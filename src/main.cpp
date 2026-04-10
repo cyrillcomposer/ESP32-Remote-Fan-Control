@@ -20,6 +20,11 @@ uint8_t sessionByte = 0x89;   // arbitrary — varies across real-app sessions
 unsigned long lastActivityMs = 0;
 const unsigned long IDLE_POLL_MS = 4000;  // send idle poll every 4s when no commands
 
+// Stats
+int statsOK = 0;
+int statsFail = 0;
+int statsReconn = 0;
+
 // ── Low-level send ────────────────────────────────────
 bool rawSend(const uint8_t* cmd, size_t cmdLen) {
   if (!fanClient.connected()) return false;
@@ -76,11 +81,17 @@ bool doConnect() {
 
   if (!fanClient.connect(FAN_IP, FAN_PORT)) return false;
 
+  // Disable Nagle's algorithm — packets must go out immediately
+  fanClient.setNoDelay(true);
+
   // Handshake: 24-byte MAC pair (no command byte, no 0x00 separator)
   if (!rawSend(nullptr, 0)) return false;
 
   int bytes = readResponse(3000);
   if (bytes > 0) {
+    // Drain any extra status pushes the fan sends after handshake
+    delay(100);
+    drainRx();
     sessionActive = true;
     pollCounter = 0x15;  // counter starts low
     lastActivityMs = millis();
@@ -144,16 +155,22 @@ bool sendCommand(const char* label, const uint8_t* cmd, size_t cmdLen) {
       drainRx();
 
       lastActivityMs = millis();
+      statsOK++;
       Serial.print(">> ");
       Serial.print(label);
       Serial.print(" OK (");
       Serial.print(bytes);
-      Serial.println("b)");
+      Serial.print("b) [");
+      Serial.print(statsOK);
+      Serial.print("/");
+      Serial.print(statsOK + statsFail);
+      Serial.println("]");
       return true;
     }
 
     // Failed — reconnect and try once more
     if (attempt == 0) {
+      statsReconn++;
       Serial.print(">> ");
       Serial.print(label);
       Serial.println(" no response, reconnecting...");
@@ -161,9 +178,14 @@ bool sendCommand(const char* label, const uint8_t* cmd, size_t cmdLen) {
     }
   }
 
+  statsFail++;
   Serial.print(">> ");
   Serial.print(label);
-  Serial.println(" FAILED");
+  Serial.print(" FAILED [");
+  Serial.print(statsOK);
+  Serial.print("/");
+  Serial.print(statsOK + statsFail);
+  Serial.println("]");
   return false;
 }
 
@@ -308,10 +330,21 @@ void processCommand(String input) {
     Serial.print("Sender:  "); Serial.println(senderMac);
     Serial.print("SByte:   0x"); Serial.println(sessionByte, HEX);
     Serial.print("PollCt:  0x"); Serial.println(pollCounter, HEX);
+    int total = statsOK + statsFail;
+    Serial.print("Stats:   "); Serial.print(statsOK); Serial.print("/");
+    Serial.print(total); Serial.print(" OK");
+    if (total > 0) {
+      Serial.print(" ("); Serial.print(statsOK * 100 / total); Serial.print("%)");
+    }
+    Serial.print(", reconns="); Serial.println(statsReconn);
     if (WiFi.status() == WL_CONNECTED) {
       Serial.print("IP:      "); Serial.println(WiFi.localIP());
       Serial.print("MAC:     "); Serial.println(WiFi.macAddress());
     }
+  }
+  else if (input == "reset") {
+    statsOK = statsFail = statsReconn = 0;
+    Serial.println(">> Stats reset");
   }
   else if (input == "wifi") {
     fanClient.stop(); sessionActive = false;
@@ -322,17 +355,44 @@ void processCommand(String input) {
   }
 }
 
+// ── Connect WiFi with spoofed MAC from the start ──────
+bool connectWiFiSpoofed() {
+  Serial.print("WiFi '");
+  Serial.print(FAN_SSID);
+  Serial.print("' (spoofed MAC)...");
+  WiFi.mode(WIFI_STA);
+
+  // Set MAC BEFORE connecting — fan sees us as the phone at WiFi level
+  uint8_t phoneMacBytes[6] = {0xC0, 0xEE, 0xB7, 0xC9, 0xBA, 0xA3};
+  esp_wifi_set_mac(WIFI_IF_STA, phoneMacBytes);
+
+  WiFi.begin(FAN_SSID, FAN_PASS);
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 30) {
+    delay(500); Serial.print("."); tries++;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(" FAILED");
+    return false;
+  }
+  Serial.println(" OK");
+  Serial.print("  IP: "); Serial.print(WiFi.localIP());
+  Serial.print("  MAC: "); Serial.println(WiFi.macAddress());
+  senderMac = PHONE_MAC;
+  return true;
+}
+
 // ── Setup ─────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println();
   Serial.println("================================");
-  Serial.println("  3D Hologram Fan Controller v13");
-  Serial.println("  poll-after-cmd strategy");
+  Serial.println("  3D Hologram Fan Controller v14");
+  Serial.println("  NODELAY + MAC spoof + stats");
   Serial.println("================================");
 
-  if (connectWiFi()) {
+  if (connectWiFiSpoofed()) {
     Serial.println();
     connectWithRetries();
   }
